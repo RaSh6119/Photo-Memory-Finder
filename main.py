@@ -1,6 +1,79 @@
-from flask import Flask
+import os
+import uuid
+from datetime import datetime
+
+from flask import Flask, request, jsonify
+from google.cloud import storage, firestore, pubsub_v1
+
 app = Flask(__name__)
 
+# ---------- Config ----------
+PROJECT_ID = os.environ.get("GCP_PROJECT") or os.environ.get("GOOGLE_CLOUD_PROJECT")
+BUCKET_NAME = os.environ.get("PMF_BUCKET_NAME", "pmf-photos")
+UPLOAD_TOPIC = os.environ.get("PMF_UPLOAD_TOPIC", "pmf-upload-topic")
+
+# ---------- Clients (created once) ----------
+storage_client = storage.Client()
+firestore_client = firestore.Client()
+pubsub_client = pubsub_v1.PublisherClient()
+topic_path = pubsub_client.topic_path(PROJECT_ID, UPLOAD_TOPIC)
+
+# ---------- Routes ----------
+
 @app.get("/")
-def root():
-    return "ok"
+def health():
+    return jsonify({"status": "upload-api-ok"})
+
+@app.post("/upload")
+def upload_photo():
+    # 1. Get file from request
+    if "file" not in request.files:
+        return jsonify({"error": "No file part named 'file'"}), 400
+
+    file = request.files["file"]
+    if file.filename == "":
+        return jsonify({"error": "Empty filename"}), 400
+
+    # (optional) user id from form or header
+    user_id = request.form.get("user_id", "anonymous")
+
+    # 2. Build GCS path
+    file_ext = os.path.splitext(file.filename)[1] or ".jpg"
+    image_id = str(uuid.uuid4())
+    gcs_path = f"uploads/{user_id}/{image_id}{file_ext}"
+
+    # 3. Upload to GCS
+    bucket = storage_client.bucket(BUCKET_NAME)
+    blob = bucket.blob(gcs_path)
+    blob.upload_from_file(file, content_type=file.mimetype)
+
+    # 4. Create Firestore doc
+    doc_ref = firestore_client.collection("images").document(image_id)
+    doc_data = {
+        "imageId": image_id,
+        "userId": user_id,
+        "bucket": BUCKET_NAME,
+        "gcsPath": gcs_path,
+        "originalFilename": file.filename,
+        "uploadedAt": datetime.utcnow(),
+        "status": "uploaded",   # will become 'processed' after workers
+    }
+    doc_ref.set(doc_data)
+
+    # 5. Publish Pub/Sub message for Ingest Worker
+    message = {
+        "imageId": image_id,
+        "bucket": BUCKET_NAME,
+        "gcsPath": gcs_path,
+        "userId": user_id,
+    }
+    # Pub/Sub requires bytes
+    payload = str(message).encode("utf-8")
+    pubsub_client.publish(topic_path, data=payload)
+
+    # 6. Return response
+    return jsonify({
+        "message": "Upload successful",
+        "imageId": image_id,
+        "gcsPath": gcs_path,
+    }), 200
