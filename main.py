@@ -1,6 +1,6 @@
 import os
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 
 from flask import Flask, request, jsonify
 from google.cloud import storage, firestore, pubsub_v1
@@ -55,7 +55,7 @@ def upload_photo():
         "bucket": BUCKET_NAME,
         "gcsPath": gcs_path,
         "originalFilename": file.filename,
-        "uploadedAt": datetime.utcnow(),
+        "uploadedAt": datetime.now(timezone.utc),
         "status": "uploaded",   # will become 'processed' after workers
     }
     doc_ref.set(doc_data)
