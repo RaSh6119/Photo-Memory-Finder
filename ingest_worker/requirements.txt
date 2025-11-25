@@ -4,3 +4,4 @@ google-cloud-storage
 google-cloud-firestore
 google-cloud-pubsub
 Pillow
+google-api-core
