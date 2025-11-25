@@ -1,6 +1,5 @@
 import ast
 import base64
-import json
 import os
 from datetime import datetime, timezone
 from io import BytesIO
@@ -21,31 +20,24 @@ embed_topic_path = pubsub_client.topic_path(PROJECT_ID, EMBED_TOPIC)
 
 
 @app.post("/")
-def handle_event():
+def handle_pubsub_push():
     envelope = request.get_json(silent=True)
-    if not envelope:
-        print("No JSON received")
-        return ("", 400)
+    if not envelope or "message" not in envelope:
+        print("Bad Pub/Sub push request:", envelope)
+        return ("Bad Request", 400)
 
-    # Eventarc Pub/Sub event structure:
-    # { ..., "data": { "message": { "data": "...", "attributes": {...} } } }
-    if "data" not in envelope or "message" not in envelope["data"]:
-        print(f"Unexpected envelope: {json.dumps(envelope)[:500]}")
-        return ("", 400)
-
-    message = envelope["data"]["message"]
-
+    message = envelope["message"]
     if "data" not in message:
-        print("No data field in message")
-        return ("", 400)
+        print("No data in Pub/Sub message")
+        return ("Bad Request", 400)
 
+    # decode original payload from upload-api
     try:
         payload_str = base64.b64decode(message["data"]).decode("utf-8")
-        # upload-api published str(dict), not JSON, so use literal_eval
-        payload = ast.literal_eval(payload_str)
+        payload = ast.literal_eval(payload_str)   # we published str(dict)
     except Exception as e:
-        print("Failed to decode message:", e)
-        return ("", 400)
+        print("Failed to decode payload:", e)
+        return ("Bad Request", 400)
 
     print("Decoded payload:", payload)
 
@@ -85,4 +77,5 @@ def handle_event():
         data=str(payload).encode("utf-8"),
     )
 
+    # Pub/Sub push expects a 200
     return jsonify({"status": "ok"})
