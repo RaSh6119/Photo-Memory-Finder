@@ -1,60 +1,49 @@
 from flask import Flask, request
 from google.cloud import storage, firestore
-import base64
-import json
-from datetime import datetime, timezone
+import base64, json, datetime as dt
 
 app = Flask(__name__)
 
-db = firestore.Client()
+PROJECT_ID = "photomemoryfinder"
+PMF_BUCKET_NAME = "pmf-photos"
+PMF_IMAGES_COLLECTION = "images"
+
 storage_client = storage.Client()
+firestore_client = firestore.Client(project=PROJECT_ID)
 
 @app.post("/")
-def handle_pubsub():
-    try:
-        envelope = request.get_json(silent=True)
+def handle_pubsub_push():
+    envelope = request.get_json()
+    if not envelope:
+        return ("Bad Request: no JSON", 400)
 
-        if not envelope:
-            return ("No JSON received", 400)
+    msg = envelope.get("message")
+    if not msg or "data" not in msg:
+        return ("Bad Request: no message.data", 400)
 
-        # Pub/Sub message in Eventarc has body in `message.data`
-        if "message" not in envelope:
-            return ("Invalid Pub/Sub message", 400)
+    # Decode Pub/Sub message
+    payload = json.loads(
+        base64.b64decode(msg["data"]).decode("utf-8")
+    )
 
-        message = envelope["message"]
-        data = message.get("data")
+    image_id = payload["imageId"]
+    bucket = payload["bucket"]
+    gcs_path = payload["gcsPath"]
 
-        if not data:
-            return ("No data field", 400)
+    # 1) Download object (just to prove it works – you can extend later)
+    blob = storage_client.bucket(bucket).blob(gcs_path)
+    image_bytes = blob.download_as_bytes()
 
-        # Decode Base64 payload
-        payload = json.loads(base64.b64decode(data).decode("utf-8"))
-        print("Decoded message:", payload)
-
-        bucket_name = payload["bucket"]
-        gcs_path = payload["gcsPath"]
-        image_id = payload["imageId"]
-        user_id = payload["userId"]
-
-        # Download file
-        bucket = storage_client.bucket(bucket_name)
-        blob = bucket.blob(gcs_path)
-
-        try:
-            file_bytes = blob.download_as_bytes()
-        except Exception as e:
-            print("ERROR downloading from GCS:", str(e))
-            return ("Failed to download", 500)
-
-        # Update Firestore
-        db.collection("images").document(image_id).update({
+    # 2) Update Firestore document
+    doc_ref = firestore_client.collection(PMF_IMAGES_COLLECTION).document(image_id)
+    doc_ref.set(
+        {
             "status": "ingested",
-            "ingestedAt": datetime.now(timezone.utc)
-        })
+            "ingestedAt": dt.datetime.utcnow(),
+        },
+        merge=True,
+    )
 
-        print("Successfully ingested:", image_id)
-        return ("OK", 200)
+    # (Later: extract EXIF/OCR and publish to embed-topic here)
 
-    except Exception as e:
-        print("Exception:", str(e))
-        return ("Internal error", 500)
+    return ("OK", 200)
