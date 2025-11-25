@@ -8,10 +8,6 @@ from google.cloud import firestore, pubsub_v1
 
 app = Flask(__name__)
 
-# -------------------------------------------------------------------
-# Config / clients
-# -------------------------------------------------------------------
-
 PROJECT_ID = os.environ.get("GOOGLE_CLOUD_PROJECT")
 IMAGES_COLLECTION = os.environ.get("PMF_IMAGES_COLLECTION", "images")
 EMBED_TOPIC = os.environ.get("PMF_EMBED_TOPIC", "pmf-embed-topic")
@@ -21,18 +17,11 @@ pubsub_client = pubsub_v1.PublisherClient()
 embed_topic_path = pubsub_client.topic_path(PROJECT_ID, EMBED_TOPIC)
 
 
-# -------------------------------------------------------------------
-# Helpers
-# -------------------------------------------------------------------
-
 def _extract_pubsub_message(envelope: dict):
     """
-    Supports both:
-      1) Custom Pub/Sub push:
-         { "message": { "data": "..." } }
-
-      2) Eventarc-ish CloudEvent:
-         { "data": { "message": { "data": "..." } } }
+    Supports:
+      { "message": { "data": "..." } }
+      { "data": { "message": { "data": "..." } } }
     """
     if not envelope:
         return None
@@ -49,34 +38,44 @@ def _extract_pubsub_message(envelope: dict):
 
 
 def _decode_payload(message: dict):
-    """Decode the dict that upload-api published as str(dict)."""
+    """Decode the dict that upload-api published as str(dict) or JSON."""
     raw = message.get("data")
     if raw is None:
         raise ValueError("No 'data' field in Pub/Sub message")
 
     payload_str = base64.b64decode(raw).decode("utf-8")
-    # upload-api publishes str(dict), not JSON
-    return ast.literal_eval(payload_str)
+    print("payload_str:", payload_str)
 
+    # First try str(dict) style
+    try:
+        return ast.literal_eval(payload_str)
+    except Exception:
+        pass
 
-# -------------------------------------------------------------------
-# Main handler
-# -------------------------------------------------------------------
+    # Fallback: try JSON if you ever switch upload-api to JSON
+    try:
+        import json
+        return json.loads(payload_str)
+    except Exception:
+        raise ValueError(f"Cannot parse payload_str: {payload_str}")
+
 
 @app.post("/")
 def handle_pubsub_push():
     envelope = request.get_json(silent=True)
+    print("envelope:", envelope)
+
     if envelope is None:
         print("No JSON in request body")
         return ("Bad Request: no JSON", 400)
 
     message = _extract_pubsub_message(envelope)
+    print("message:", message)
+
     if not message:
         print("Unexpected Pub/Sub envelope:", envelope)
-        # Ack so bad messages don't retry forever
         return ("Bad Request: bad envelope", 200)
 
-    # ---- Decode upload payload ----
     try:
         payload = _decode_payload(message)
     except Exception as e:
@@ -88,30 +87,27 @@ def handle_pubsub_push():
     image_id = payload.get("imageId")
     bucket_name = payload.get("bucket")
     gcs_path = payload.get("gcsPath")
+    print("image_id:", image_id, "bucket:", bucket_name, "gcsPath:", gcs_path)
 
     if not (image_id and bucket_name and gcs_path):
         print("Missing required fields in payload:", payload)
         return ("Bad Request: missing fields", 200)
 
-    # ----------------------------------------------------------------
-    # 1) ALWAYS update Firestore to ingested
-    # ----------------------------------------------------------------
+    # ---- 1) Update Firestore ----
     try:
         firestore_client.collection(IMAGES_COLLECTION).document(image_id).set(
             {
                 "status": "ingested",
                 "ingestedAt": datetime.now(timezone.utc),
             },
-            merge=True,  # keep existing fields from upload-api
+            merge=True,  # keep uploadedAt, userId, etc.
         )
         print(f"Firestore updated for image_id={image_id}")
     except Exception as e:
         print("Failed to update Firestore for image_id", image_id, ":", e)
         return ("Internal error updating Firestore", 500)
 
-    # ----------------------------------------------------------------
-    # 2) Publish to embed topic (non-fatal)
-    # ----------------------------------------------------------------
+    # ---- 2) Publish to embed topic (still non-fatal) ----
     try:
         pubsub_client.publish(
             embed_topic_path,
@@ -124,6 +120,5 @@ def handle_pubsub_push():
     return jsonify({"status": "ok"}), 200
 
 
-# Local testing (ignored by Cloud Run)
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "8080")), debug=True)
