@@ -1,124 +1,60 @@
-import ast
+from flask import Flask, request
+from google.cloud import storage, firestore
 import base64
-import os
+import json
 from datetime import datetime, timezone
-
-from flask import Flask, request, jsonify
-from google.cloud import firestore, pubsub_v1
 
 app = Flask(__name__)
 
-PROJECT_ID = os.environ.get("GOOGLE_CLOUD_PROJECT")
-IMAGES_COLLECTION = os.environ.get("PMF_IMAGES_COLLECTION", "images")
-EMBED_TOPIC = os.environ.get("PMF_EMBED_TOPIC", "pmf-embed-topic")
-
-firestore_client = firestore.Client()
-pubsub_client = pubsub_v1.PublisherClient()
-embed_topic_path = pubsub_client.topic_path(PROJECT_ID, EMBED_TOPIC)
-
-
-def _extract_pubsub_message(envelope: dict):
-    """
-    Supports:
-      { "message": { "data": "..." } }
-      { "data": { "message": { "data": "..." } } }
-    """
-    if not envelope:
-        return None
-
-    msg = envelope.get("message")
-    if isinstance(msg, dict):
-        return msg
-
-    data = envelope.get("data")
-    if isinstance(data, dict) and isinstance(data.get("message"), dict):
-        return data["message"]
-
-    return None
-
-
-def _decode_payload(message: dict):
-    """Decode the dict that upload-api published as str(dict) or JSON."""
-    raw = message.get("data")
-    if raw is None:
-        raise ValueError("No 'data' field in Pub/Sub message")
-
-    payload_str = base64.b64decode(raw).decode("utf-8")
-    print("payload_str:", payload_str)
-
-    # First try str(dict) style
-    try:
-        return ast.literal_eval(payload_str)
-    except Exception:
-        pass
-
-    # Fallback: try JSON if you ever switch upload-api to JSON
-    try:
-        import json
-        return json.loads(payload_str)
-    except Exception:
-        raise ValueError(f"Cannot parse payload_str: {payload_str}")
-
+db = firestore.Client()
+storage_client = storage.Client()
 
 @app.post("/")
-def handle_pubsub_push():
-    envelope = request.get_json(silent=True)
-    print("envelope:", envelope)
-
-    if envelope is None:
-        print("No JSON in request body")
-        return ("Bad Request: no JSON", 400)
-
-    message = _extract_pubsub_message(envelope)
-    print("message:", message)
-
-    if not message:
-        print("Unexpected Pub/Sub envelope:", envelope)
-        return ("Bad Request: bad envelope", 200)
-
+def handle_pubsub():
     try:
-        payload = _decode_payload(message)
+        envelope = request.get_json(silent=True)
+
+        if not envelope:
+            return ("No JSON received", 400)
+
+        # Pub/Sub message in Eventarc has body in `message.data`
+        if "message" not in envelope:
+            return ("Invalid Pub/Sub message", 400)
+
+        message = envelope["message"]
+        data = message.get("data")
+
+        if not data:
+            return ("No data field", 400)
+
+        # Decode Base64 payload
+        payload = json.loads(base64.b64decode(data).decode("utf-8"))
+        print("Decoded message:", payload)
+
+        bucket_name = payload["bucket"]
+        gcs_path = payload["gcsPath"]
+        image_id = payload["imageId"]
+        user_id = payload["userId"]
+
+        # Download file
+        bucket = storage_client.bucket(bucket_name)
+        blob = bucket.blob(gcs_path)
+
+        try:
+            file_bytes = blob.download_as_bytes()
+        except Exception as e:
+            print("ERROR downloading from GCS:", str(e))
+            return ("Failed to download", 500)
+
+        # Update Firestore
+        db.collection("images").document(image_id).update({
+            "status": "ingested",
+            "ingestedAt": datetime.now(timezone.utc)
+        })
+
+        print("Successfully ingested:", image_id)
+        return ("OK", 200)
+
     except Exception as e:
-        print("Failed to decode payload:", e, "raw:", message.get("data"))
-        return ("Bad Request: decode error", 200)
-
-    print("Decoded payload:", payload)
-
-    image_id = payload.get("imageId")
-    bucket_name = payload.get("bucket")
-    gcs_path = payload.get("gcsPath")
-    print("image_id:", image_id, "bucket:", bucket_name, "gcsPath:", gcs_path)
-
-    if not (image_id and bucket_name and gcs_path):
-        print("Missing required fields in payload:", payload)
-        return ("Bad Request: missing fields", 200)
-
-    # ---- 1) Update Firestore ----
-    try:
-        firestore_client.collection(IMAGES_COLLECTION).document(image_id).set(
-            {
-                "status": "ingested",
-                "ingestedAt": datetime.now(timezone.utc),
-            },
-            merge=True,  # keep uploadedAt, userId, etc.
-        )
-        print(f"Firestore updated for image_id={image_id}")
-    except Exception as e:
-        print("Failed to update Firestore for image_id", image_id, ":", e)
-        return ("Internal error updating Firestore", 500)
-
-    # ---- 2) Publish to embed topic (still non-fatal) ----
-    try:
-        pubsub_client.publish(
-            embed_topic_path,
-            data=str(payload).encode("utf-8"),
-        )
-        print(f"Published to embed topic for image_id={image_id}")
-    except Exception as e:
-        print("Failed to publish to embed topic:", e)
-
-    return jsonify({"status": "ok"}), 200
-
-
-if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "8080")), debug=True)
+        print("Exception:", str(e))
+        return ("Internal error", 500)
