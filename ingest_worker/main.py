@@ -1,12 +1,13 @@
+import ast
 import base64
 import json
 import os
 from datetime import datetime, timezone
+from io import BytesIO
 
 from flask import Flask, request, jsonify
 from google.cloud import storage, firestore, pubsub_v1
 from PIL import Image, ExifTags
-from io import BytesIO
 
 app = Flask(__name__)
 
@@ -18,26 +19,46 @@ firestore_client = firestore.Client()
 pubsub_client = pubsub_v1.PublisherClient()
 embed_topic_path = pubsub_client.topic_path(PROJECT_ID, EMBED_TOPIC)
 
+
 @app.post("/")
-def handle_pubsub():
-    envelope = request.json
+def handle_event():
+    envelope = request.get_json(silent=True)
     if not envelope:
-        return ("Bad Request", 400)
+        print("No JSON received")
+        return ("", 400)
 
-    pubsub_message = envelope["message"]
-    data = base64.b64decode(pubsub_message["data"]).decode("utf-8")
-    message = eval(data)   # because we published str(dict)
+    # Eventarc Pub/Sub event structure:
+    # { ..., "data": { "message": { "data": "...", "attributes": {...} } } }
+    if "data" not in envelope or "message" not in envelope["data"]:
+        print(f"Unexpected envelope: {json.dumps(envelope)[:500]}")
+        return ("", 400)
 
-    image_id = message["imageId"]
-    bucket_name = message["bucket"]
-    gcs_path = message["gcsPath"]
+    message = envelope["data"]["message"]
 
-    # --- download from GCS ---
+    if "data" not in message:
+        print("No data field in message")
+        return ("", 400)
+
+    try:
+        payload_str = base64.b64decode(message["data"]).decode("utf-8")
+        # upload-api published str(dict), not JSON, so use literal_eval
+        payload = ast.literal_eval(payload_str)
+    except Exception as e:
+        print("Failed to decode message:", e)
+        return ("", 400)
+
+    print("Decoded payload:", payload)
+
+    image_id = payload["imageId"]
+    bucket_name = payload["bucket"]
+    gcs_path = payload["gcsPath"]
+
+    # ---- download file from GCS ----
     bucket = storage_client.bucket(bucket_name)
     blob = bucket.blob(gcs_path)
     image_bytes = blob.download_as_bytes()
 
-    # --- extract EXIF ---
+    # ---- EXIF extraction ----
     exif_data = {}
     try:
         image = Image.open(BytesIO(image_bytes))
@@ -49,17 +70,19 @@ def handle_pubsub():
     except Exception as e:
         print("EXIF extraction failed:", e)
 
-    # --- update Firestore ---
-    firestore_client.collection("images").document(image_id).update({
-        "exif": exif_data,
-        "status": "ingested",
-        "ingestedAt": datetime.now(timezone.utc)
-    })
+    # ---- update Firestore ----
+    firestore_client.collection("images").document(image_id).update(
+        {
+            "exif": exif_data,
+            "status": "ingested",
+            "ingestedAt": datetime.now(timezone.utc),
+        }
+    )
 
-    # --- send to embed-topic ---
+    # ---- publish to embed-topic ----
     pubsub_client.publish(
         embed_topic_path,
-        data=str(message).encode("utf-8")
+        data=str(payload).encode("utf-8"),
     )
 
     return jsonify({"status": "ok"})
