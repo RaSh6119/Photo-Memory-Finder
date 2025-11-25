@@ -1,5 +1,6 @@
 import os
 import uuid
+import json  # <--- CHANGED: Added json import
 from datetime import datetime, timezone
 
 from flask import Flask, request, jsonify
@@ -67,9 +68,17 @@ def upload_photo():
         "gcsPath": gcs_path,
         "userId": user_id,
     }
-    # Pub/Sub requires bytes
-    payload = str(message).encode("utf-8")
-    pubsub_client.publish(topic_path, data=payload)
+    
+    # --- CHANGED: Use json.dumps to ensure valid JSON format ---
+    try:
+        payload = json.dumps(message).encode("utf-8")
+        future = pubsub_client.publish(topic_path, data=payload)
+        future.result() # Wait for the publish to complete to catch errors
+        print(f"Published message ID: {future.result()}")
+    except Exception as e:
+        print(f"Publishing failed: {e}")
+        return jsonify({"error": "Failed to trigger processing", "details": str(e)}), 500
+    # -----------------------------------------------------------
 
     # 6. Return response
     return jsonify({
