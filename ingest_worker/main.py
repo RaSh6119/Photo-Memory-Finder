@@ -2,12 +2,9 @@ import ast
 import base64
 import os
 from datetime import datetime, timezone
-from io import BytesIO
 
 from flask import Flask, request, jsonify
-from google.cloud import storage, firestore, pubsub_v1
-from google.api_core.exceptions import NotFound
-from PIL import Image, ExifTags
+from google.cloud import firestore, pubsub_v1
 
 app = Flask(__name__)
 
@@ -16,17 +13,16 @@ app = Flask(__name__)
 # -------------------------------------------------------------------
 
 PROJECT_ID = os.environ.get("GOOGLE_CLOUD_PROJECT")
-EMBED_TOPIC = os.environ.get("PMF_EMBED_TOPIC", "pmf-embed-topic")
 IMAGES_COLLECTION = os.environ.get("PMF_IMAGES_COLLECTION", "images")
+EMBED_TOPIC = os.environ.get("PMF_EMBED_TOPIC", "pmf-embed-topic")
 
-storage_client = storage.Client()
 firestore_client = firestore.Client()
 pubsub_client = pubsub_v1.PublisherClient()
 embed_topic_path = pubsub_client.topic_path(PROJECT_ID, EMBED_TOPIC)
 
 
 # -------------------------------------------------------------------
-# Helper functions
+# Helpers
 # -------------------------------------------------------------------
 
 def _extract_pubsub_message(envelope: dict):
@@ -98,51 +94,23 @@ def handle_pubsub_push():
         return ("Bad Request: missing fields", 200)
 
     # ----------------------------------------------------------------
-    # 1) Try to read image + EXIF (optional – safe to fail)
-    # ----------------------------------------------------------------
-    exif_data = {}
-    try:
-        bucket = storage_client.bucket(bucket_name)
-        blob = bucket.blob(gcs_path)
-
-        if blob.exists():
-            image_bytes = blob.download_as_bytes()
-            try:
-                img = Image.open(BytesIO(image_bytes))
-                exif_raw = img._getexif()
-                if exif_raw:
-                    for tag, val in exif_raw.items():
-                        name = ExifTags.TAGS.get(tag, tag)
-                        exif_data[name] = val
-            except Exception as e:
-                print("EXIF extraction failed (probably non-image):", e)
-        else:
-            print(f"GCS object does not exist: gs://{bucket_name}/{gcs_path}")
-    except Exception as e:
-        print("Error accessing GCS:", e)
-
-    # ----------------------------------------------------------------
-    # 2) ALWAYS update Firestore to ingested, even if EXIF/GCS failed
+    # 1) ALWAYS update Firestore to ingested
     # ----------------------------------------------------------------
     try:
-        firestore_client.collection(IMAGES_COLLECTION).document(image_id).update(
+        firestore_client.collection(IMAGES_COLLECTION).document(image_id).set(
             {
-                "exif": exif_data,
                 "status": "ingested",
                 "ingestedAt": datetime.now(timezone.utc),
-            }
+            },
+            merge=True,  # keep existing fields from upload-api
         )
         print(f"Firestore updated for image_id={image_id}")
-    except NotFound:
-        print(f"Firestore doc not found for image_id={image_id}")
-        # You can choose 200 or 500; keep 200 to avoid retries
-        return ("Firestore doc not found", 200)
     except Exception as e:
         print("Failed to update Firestore for image_id", image_id, ":", e)
         return ("Internal error updating Firestore", 500)
 
     # ----------------------------------------------------------------
-    # 3) Publish to embed topic (non-fatal)
+    # 2) Publish to embed topic (non-fatal)
     # ----------------------------------------------------------------
     try:
         pubsub_client.publish(
@@ -156,6 +124,6 @@ def handle_pubsub_push():
     return jsonify({"status": "ok"}), 200
 
 
-# For local testing (ignored in Cloud Run)
+# Local testing (ignored by Cloud Run)
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "8080")), debug=True)
