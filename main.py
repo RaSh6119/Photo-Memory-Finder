@@ -8,6 +8,15 @@ from google.cloud import storage, firestore, pubsub_v1
 
 app = Flask(__name__)
 
+# --- CORS Helper Functions (ADDED) ---
+def add_cors_headers(response):
+    response.headers['Access-Control-Allow-Origin'] = '*'
+    response.headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization'
+    response.headers['Access-Control-Allow-Methods'] = 'POST, OPTIONS'
+    return response
+
+app.after_request(add_cors_headers)
+
 # ---------- Config ----------
 PROJECT_ID = os.environ.get("GCP_PROJECT") or os.environ.get("GOOGLE_CLOUD_PROJECT")
 BUCKET_NAME = os.environ.get("PMF_BUCKET_NAME", "pmf-photos")
@@ -26,7 +35,11 @@ def health():
     return jsonify({"status": "upload-api-ok"})
 
 @app.post("/upload")
+@app.route("/upload", methods=["POST", "OPTIONS"])
 def upload_photo():
+    # Handle pre-flight OPTIONS request
+    if request.method == "OPTIONS":
+        return "", 204
     # 1. Get file from request
     if "file" not in request.files:
         return jsonify({"error": "No file part named 'file'"}), 400
