@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Photo Memory Finder</title>
+    <script src="https://unpkg.com/react@18/umd/react.development.js"></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css" rel="stylesheet">
+</head>
+<body class="bg-gray-50 text-gray-800">
+    <div id="root"></div>
+
+    <script type="text/babel">
+        // --- CONFIGURATION ---
+        // These URLs match your deployed Cloud Run services
+        const UPLOAD_API_URL = "https://upload-api-732072067872.us-central1.run.app/upload";
+        const SEARCH_API_URL = "https://search-api-732072067872.us-central1.run.app/search";
+        const USER_ID = "testuser"; // Hardcoded for simplicity
+
+        function App() {
+            const [view, setView] = React.useState('search'); // 'search' or 'upload'
+            const [query, setQuery] = React.useState('');
+            const [results, setResults] = React.useState([]);
+            const [uploadFile, setUploadFile] = React.useState(null);
+            const [loading, setLoading] = React.useState(false);
+            const [message, setMessage] = React.useState(null);
+
+            const handleSearch = async (e) => {
+                e.preventDefault();
+                setLoading(true);
+                setMessage(null);
+                try {
+                    const res = await fetch(SEARCH_API_URL, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ query })
+                    });
+                    const data = await res.json();
+                    if (data.results) {
+                        setResults(data.results);
+                        if (data.results.length === 0) setMessage("No matching memories found.");
+                    } else {
+                        setMessage("Something went wrong with the search.");
+                    }
+                } catch (err) {
+                    console.error(err);
+                    setMessage("Failed to connect to Search API.");
+                }
+                setLoading(false);
+            };
+
+            const handleUpload = async (e) => {
+                e.preventDefault();
+                if (!uploadFile) return;
+                
+                setLoading(true);
+                setMessage(null);
+                const formData = new FormData();
+                formData.append('file', uploadFile);
+                formData.append('user_id', USER_ID);
+
+                try {
+                    const res = await fetch(UPLOAD_API_URL, {
+                        method: 'POST',
+                        body: formData
+                    });
+                    
+                    if (res.ok) {
+                        setMessage("Photo uploaded successfully! It will be searchable in about 20 seconds.");
+                        setUploadFile(null);
+                        // Optional: Switch to search view after a delay
+                        setTimeout(() => setView('search'), 2000);
+                    } else {
+                        setMessage("Upload failed.");
+                    }
+                } catch (err) {
+                    console.error(err);
+                    setMessage("Failed to connect to Upload API.");
+                }
+                setLoading(false);
+            };
+
+            return (
+                <div className="min-h-screen flex flex-col">
+                    {/* Header */}
+                    <header className="bg-blue-600 text-white p-4 shadow-md">
+                        <div className="max-w-4xl mx-auto flex justify-between items-center">
+                            <h1 className="text-xl font-bold flex items-center gap-2">
+                                <i className="fa-solid fa-camera-retro"></i> Photo Memory Finder
+                            </h1>
+                            <nav className="flex gap-4">
+                                <button 
+                                    onClick={() => setView('search')}
+                                    className={`px-3 py-1 rounded ${view === 'search' ? 'bg-blue-800' : 'hover:bg-blue-500'}`}
+                                >Search</button>
+                                <button 
+                                    onClick={() => setView('upload')}
+                                    className={`px-3 py-1 rounded ${view === 'upload' ? 'bg-blue-800' : 'hover:bg-blue-500'}`}
+                                >Upload</button>
+                            </nav>
+                        </div>
+                    </header>
+
+                    {/* Main Content */}
+                    <main className="flex-grow p-4">
+                        <div className="max-w-4xl mx-auto">
+                            
+                            {/* Message Banner */}
+                            {message && (
+                                <div className="bg-yellow-100 border-l-4 border-yellow-500 text-yellow-700 p-4 mb-4 rounded shadow-sm">
+                                    {message}
+                                </div>
+                            )}
+
+                            {/* SEARCH VIEW */}
+                            {view === 'search' && (
+                                <div>
+                                    <form onSubmit={handleSearch} className="flex gap-2 mb-8">
+                                        <input 
+                                            type="text" 
+                                            className="flex-grow p-3 border border-gray-300 rounded-lg shadow-sm focus:ring-2 focus:ring-blue-500 outline-none"
+                                            placeholder="Describe a memory (e.g., 'sunset at the beach')..."
+                                            value={query}
+                                            onChange={(e) => setQuery(e.target.value)}
+                                        />
+                                        <button 
+                                            type="submit" 
+                                            className="bg-blue-600 text-white px-6 py-3 rounded-lg font-semibold hover:bg-blue-700 transition shadow-sm disabled:opacity-50"
+                                            disabled={loading}
+                                        >
+                                            {loading ? <i className="fa-solid fa-spinner fa-spin"></i> : "Find"}
+                                        </button>
+                                    </form>
+
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-6">
+                                        {results.map((img) => (
+                                            <div key={img.imageId} className="bg-white rounded-xl shadow-md overflow-hidden hover:shadow-lg transition">
+                                                <div className="h-48 overflow-hidden bg-gray-200 relative group">
+                                                    <img 
+                                                        src={img.url} 
+                                                        alt="Memory" 
+                                                        className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-105" 
+                                                    />
+                                                </div>
+                                                <div className="p-3">
+                                                    <div className="flex justify-between items-center text-sm text-gray-500">
+                                                        <span>Match Score</span>
+                                                        <span className="font-mono bg-blue-100 text-blue-800 px-2 py-0.5 rounded text-xs">
+                                                            {(img.score * 100).toFixed(1)}%
+                                                        </span>
+                                                    </div>
+                                                </div>
+                                            </div>
+                                        ))}
+                                    </div>
+                                    
+                                    {results.length === 0 && !loading && (
+                                        <div className="text-center text-gray-400 mt-12">
+                                            <i className="fa-regular fa-image text-4xl mb-3"></i>
+                                            <p>Enter a description to find your photos.</p>
+                                        </div>
+                                    )}
+                                </div>
+                            )}
+
+                            {/* UPLOAD VIEW */}
+                            {view === 'upload' && (
+                                <div className="max-w-lg mx-auto bg-white p-8 rounded-xl shadow-md mt-10">
+                                    <h2 className="text-2xl font-bold mb-6 text-center text-gray-700">Add a New Memory</h2>
+                                    <form onSubmit={handleUpload} className="flex flex-col gap-6">
+                                        <div className="border-2 border-dashed border-gray-300 rounded-xl p-8 text-center hover:bg-gray-50 transition cursor-pointer relative">
+                                            <input 
+                                                type="file" 
+                                                className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
+                                                onChange={(e) => setUploadFile(e.target.files[0])}
+                                            />
+                                            {uploadFile ? (
+                                                <div className="text-green-600 font-medium">
+                                                    <i className="fa-solid fa-check-circle text-3xl mb-2"></i>
+                                                    <p>{uploadFile.name}</p>
+                                                </div>
+                                            ) : (
+                                                <div className="text-gray-400">
+                                                    <i className="fa-solid fa-cloud-arrow-up text-4xl mb-3"></i>
+                                                    <p>Click or drag photo here</p>
+                                                </div>
+                                            )}
+                                        </div>
+                                        <button 
+                                            type="submit" 
+                                            className="bg-green-600 text-white py-3 rounded-lg font-bold hover:bg-green-700 transition disabled:opacity-50 shadow-md"
+                                            disabled={!uploadFile || loading}
+                                        >
+                                            {loading ? "Uploading..." : "Upload Photo"}
+                                        </button>
+                                    </form>
+                                </div>
+                            )}
+                        </div>
+                    </main>
+                </div>
+            );
+        }
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>
