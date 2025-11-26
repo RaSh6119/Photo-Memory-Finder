@@ -1,6 +1,8 @@
 import os
 import logging
 import datetime
+import google.auth
+from google.auth import impersonated_credentials
 from flask import Flask, request, jsonify
 from google.cloud import firestore, storage
 import vertexai
@@ -14,21 +16,42 @@ BUCKET_NAME = os.environ.get("PMF_BUCKET_NAME", "pmf-photos")
 PINECONE_API_KEY = os.environ.get("PINECONE_API_KEY")
 PINECONE_INDEX_HOST = os.environ.get("PINECONE_INDEX_HOST")
 
+# --- Explicit Service Account Email ---
+SERVICE_ACCOUNT_EMAIL = "732072067872-compute@developer.gserviceaccount.com"
+
 app = Flask(__name__)
 logging.basicConfig(level=logging.INFO)
 
-# Initialize Clients
-firestore_client = firestore.Client()
-storage_client = storage.Client()
-vertexai.init(project=PROJECT_ID, location=LOCATION)
+# --- CREDENTIAL SETUP (The Fix for "Missing Private Key") ---
+# 1. Get the basic token credentials (which lack signing capability)
+source_credentials, project = google.auth.default()
+
+# 2. Wrap them in Impersonated Credentials (which enables API-based signing)
+signing_credentials = impersonated_credentials.Credentials(
+    source_credentials=source_credentials,
+    target_principal=SERVICE_ACCOUNT_EMAIL,
+    target_scopes=["[https://www.googleapis.com/auth/cloud-platform](https://www.googleapis.com/auth/cloud-platform)"],
+    lifetime=3600
+)
+
+# 3. Initialize Clients with these "smart" credentials
+# Note: Firestore and Vertex AI can use the default source_credentials, 
+# but Storage NEEDS the signing_credentials to generate signed URLs.
+firestore_client = firestore.Client(project=PROJECT_ID, credentials=source_credentials)
+storage_client = storage.Client(project=PROJECT_ID, credentials=signing_credentials)
+vertexai.init(project=PROJECT_ID, location=LOCATION, credentials=source_credentials)
+
 pc = Pinecone(api_key=PINECONE_API_KEY)
 index = pc.Index(host=PINECONE_INDEX_HOST)
 
 def generate_signed_url(blob_name):
-    """Generates a V4 signed URL which is valid for 15 minutes."""
+    """Generates a V4 signed URL using the impersonated credentials."""
     try:
         bucket = storage_client.bucket(BUCKET_NAME)
         blob = bucket.blob(blob_name)
+        
+        # Now we don't need to pass service_account_email explicitly here
+        # because 'storage_client' is already initialized with the signing capability.
         url = blob.generate_signed_url(
             version="v4",
             expiration=datetime.timedelta(minutes=15),
@@ -37,7 +60,7 @@ def generate_signed_url(blob_name):
         return url
     except Exception as e:
         logging.error(f"Error signing URL: {e}")
-        return None
+        return f"Error signing URL: {str(e)}"
 
 @app.route("/search", methods=["POST", "GET"])
 def search():
@@ -72,7 +95,6 @@ def search():
             score = match["score"]
             
             # Get GCS path from Pinecone metadata (fastest) 
-            # or fetch from Firestore if you need more details
             gcs_path = match["metadata"].get("gcs_path")
             
             if gcs_path:
