@@ -22,21 +22,29 @@ SERVICE_ACCOUNT_EMAIL = "732072067872-compute@developer.gserviceaccount.com"
 app = Flask(__name__)
 logging.basicConfig(level=logging.INFO)
 
-# --- CREDENTIAL SETUP (The Fix for "Missing Private Key") ---
-# 1. Get the basic token credentials (which lack signing capability)
+# --- CORS Helper Functions (ADDED) ---
+def add_cors_headers(response):
+    response.headers['Access-Control-Allow-Origin'] = '*'
+    response.headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization'
+    response.headers['Access-Control-Allow-Methods'] = 'POST, GET, OPTIONS'
+    return response
+
+app.after_request(add_cors_headers)
+# -------------------------------------
+
+# --- CREDENTIAL SETUP ---
+# 1. Get the basic token credentials
 source_credentials, project = google.auth.default()
 
-# 2. Wrap them in Impersonated Credentials (which enables API-based signing)
+# 2. Wrap them in Impersonated Credentials
 signing_credentials = impersonated_credentials.Credentials(
     source_credentials=source_credentials,
     target_principal=SERVICE_ACCOUNT_EMAIL,
-    target_scopes=["[https://www.googleapis.com/auth/cloud-platform](https://www.googleapis.com/auth/cloud-platform)"],
+    target_scopes=["https://www.googleapis.com/auth/cloud-platform"],
     lifetime=3600
 )
 
-# 3. Initialize Clients with these "smart" credentials
-# Note: Firestore and Vertex AI can use the default source_credentials, 
-# but Storage NEEDS the signing_credentials to generate signed URLs.
+# 3. Initialize Clients
 firestore_client = firestore.Client(project=PROJECT_ID, credentials=source_credentials)
 storage_client = storage.Client(project=PROJECT_ID, credentials=signing_credentials)
 vertexai.init(project=PROJECT_ID, location=LOCATION, credentials=source_credentials)
@@ -50,8 +58,8 @@ def generate_signed_url(blob_name):
         bucket = storage_client.bucket(BUCKET_NAME)
         blob = bucket.blob(blob_name)
         
-        # Now we don't need to pass service_account_email explicitly here
-        # because 'storage_client' is already initialized with the signing capability.
+        # 'storage_client' uses signing_credentials, so explicit service account email 
+        # is optional here, but good for clarity if needed.
         url = blob.generate_signed_url(
             version="v4",
             expiration=datetime.timedelta(minutes=15),
@@ -62,8 +70,13 @@ def generate_signed_url(blob_name):
         logging.error(f"Error signing URL: {e}")
         return f"Error signing URL: {str(e)}"
 
-@app.route("/search", methods=["POST", "GET"])
+# CHANGED: Added OPTIONS method for CORS pre-flight
+@app.route("/search", methods=["POST", "GET", "OPTIONS"])
 def search():
+    # CHANGED: Handle pre-flight OPTIONS request
+    if request.method == "OPTIONS":
+        return "", 204
+
     # 1. Get the query text
     query_text = request.args.get("q")
     if request.method == "POST":
