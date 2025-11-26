@@ -1,11 +1,12 @@
 import os
 import json
 import logging
+import base64
 from flask import Flask, request
 from google.cloud import firestore, storage
 import vertexai
 from vertexai.vision_models import MultiModalEmbeddingModel, Image
-from pinecone import Pinecone  # Using Pinecone for simplicity
+from pinecone import Pinecone
 
 # Config
 PROJECT_ID = os.environ.get("GCP_PROJECT") or "photomemoryfinder"
@@ -32,7 +33,12 @@ def handle_embed():
     if "message" not in envelope:
         return "Invalid Envelope", 400
     
-    msg_data = json.loads(base64.b64decode(envelope["message"]["data"]).decode("utf-8"))
+    try:
+        msg_data = json.loads(base64.b64decode(envelope["message"]["data"]).decode("utf-8"))
+    except Exception as e:
+        logging.error(f"Failed to decode message: {e}")
+        return "Invalid Message", 400
+
     image_id = msg_data.get("imageId")
     gcs_path = msg_data.get("gcsPath")
     bucket_name = msg_data.get("bucket")
