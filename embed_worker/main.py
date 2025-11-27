@@ -28,7 +28,9 @@ index = pc.Index(host=PINECONE_INDEX_HOST)
 # --- LOAD MODELS ---
 # We are using the specific latest stable model from your screenshot
 gemini_model = GenerativeModel("gemini-2.5-flash")
-embed_model = MultiModalEmbeddingModel.from_pretrained("multimodalembedding")
+
+# CHANGED: Use the specific version tag '@001' found in your screenshot
+embed_model = MultiModalEmbeddingModel.from_pretrained("multimodalembedding@001")
 
 # Ensure mimetypes are loaded
 mimetypes.init()
@@ -95,8 +97,16 @@ def handle_embed():
         logging.info(f"Gemini Description: {description}")
 
         # 3. Embed the DESCRIPTION
-        embeddings = embed_model.get_embeddings(contextual_text=description)
-        vector = embeddings.text_embedding
+        # CHANGED: Truncate description to prevent token limit errors in the embedding model
+        # The multimodalembedding model has a token limit (approx 2048 characters is safe)
+        safe_description_for_embedding = description[:2000]
+        
+        try:
+            embeddings = embed_model.get_embeddings(contextual_text=safe_description_for_embedding)
+            vector = embeddings.text_embedding
+        except Exception as embed_err:
+            logging.error(f"Embedding generation failed: {embed_err}")
+            raise embed_err # Re-raise to trigger the main exception handler
 
         # 4. Upsert to Pinecone
         safe_metadata_desc = (description[:900] + '..') if len(description) > 900 else description
