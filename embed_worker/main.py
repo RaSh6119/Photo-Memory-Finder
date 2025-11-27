@@ -6,6 +6,7 @@ from flask import Flask, request
 from google.cloud import firestore, storage
 import vertexai
 from vertexai.vision_models import MultiModalEmbeddingModel, Image
+from vertexai.generative_models import GenerativeModel, Part
 from pinecone import Pinecone
 
 # Config
@@ -22,6 +23,10 @@ firestore_client = firestore.Client()
 vertexai.init(project=PROJECT_ID, location=LOCATION)
 pc = Pinecone(api_key=PINECONE_API_KEY)
 index = pc.Index(host=PINECONE_INDEX_HOST)
+
+gemini_model = GenerativeModel("gemini-1.5-flash-001")
+
+embed_model = MultiModalEmbeddingModel.from_pretrained("multimodalembedding")
 
 @app.route("/", methods=["POST"])
 def handle_embed():
@@ -46,35 +51,44 @@ def handle_embed():
     logging.info(f"Embedding image: {image_id}")
 
     try:
-        # 2. Generate Embedding using Vertex AI
-        model = MultiModalEmbeddingModel.from_pretrained("multimodalembedding")
-        
-        # We can pass the GCS URI directly if it's in the same project!
+        # 1. Prepare Image for Gemini
         gcs_uri = f"gs://{bucket_name}/{gcs_path}"
-        image = Image.load_from_file(gcs_uri)
-        
-        embeddings = model.get_embeddings(image=image)
-        vector = embeddings.image_embedding  # This is a list of 1408 floats
+        image_part = Part.from_uri(gcs_uri, mime_type="image/jpeg") # Defaulting to jpeg, auto-detects usually works
 
-        # 3. Upsert to Vector DB (Pinecone)
-        # We store the imageId as the ID, and the vector as the values
+        # 2. Ask Gemini to Describe it (The "Intelligence" Upgrade)
+        prompt = "Describe this image in detail. Mention objects, colors, actions, text, and the mood. Be concise but thorough."
+        response = gemini_model.generate_content([image_part, prompt])
+        description = response.text
+        logging.info(f"Gemini Description: {description}")
+
+        # 3. Embed the DESCRIPTION (Not just the pixels)
+        # Embedding text is often more accurate for search than embedding raw pixels
+        embeddings = embed_model.get_embeddings(contextual_text=description)
+        vector = embeddings.text_embedding
+
+        # 4. Upsert to Pinecone (Vector + Metadata)
         index.upsert(
             vectors=[
                 {
                     "id": image_id,
                     "values": vector,
-                    "metadata": {"gcs_path": gcs_path} # Optional metadata
+                    "metadata": {
+                        "gcs_path": gcs_path,
+                        "ai_description": description  # Store the description so we can see it later!
+                    } 
                 }
             ]
         )
 
-        # 4. Update Firestore
+        # 5. Update Firestore
         firestore_client.collection("images").document(image_id).update({
             "status": "indexed",
-            "embedding_done": True
+            "embedding_done": True,
+            "ai_description": description, # Validating in Firestore is helpful
+            "model_used": "gemini-1.5-flash"
         })
         
-        logging.info(f"Successfully indexed {image_id}")
+        logging.info(f"Successfully indexed {image_id} with Gemini description")
         return "", 204
 
     except Exception as e:
