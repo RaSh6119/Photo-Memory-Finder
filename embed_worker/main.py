@@ -97,9 +97,8 @@ def handle_embed():
         logging.info(f"Gemini Description: {description}")
 
         # 3. Embed the DESCRIPTION
-        # CHANGED: Truncate description to prevent token limit errors in the embedding model
-        # The multimodalembedding model has a token limit (approx 2048 characters is safe)
-        safe_description_for_embedding = description[:2000]
+        # CHANGED: Truncate description to strictly less than 1024 characters
+        safe_description_for_embedding = description[:1000]
         
         try:
             embeddings = embed_model.get_embeddings(contextual_text=safe_description_for_embedding)
