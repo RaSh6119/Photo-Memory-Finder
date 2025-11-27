@@ -91,7 +91,7 @@ def search():
 
     try:
         # 2. Convert text to vector using Vertex AI
-        model = MultiModalEmbeddingModel.from_pretrained("multimodalembedding")
+        model = MultiModalEmbeddingModel.from_pretrained("multimodalembedding@001")
         embeddings = model.get_embeddings(contextual_text=query_text)
         vector = embeddings.text_embedding
 

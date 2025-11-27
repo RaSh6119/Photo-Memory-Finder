@@ -7,7 +7,7 @@ from flask import Flask, request
 from google.cloud import firestore, storage
 import vertexai
 from vertexai.generative_models import GenerativeModel, Part, HarmCategory, HarmBlockThreshold
-from vertexai.vision_models import MultiModalEmbeddingModel
+from vertexai.vision_models import MultiModalEmbeddingModel, Image
 from pinecone import Pinecone
 
 # Config
@@ -26,10 +26,7 @@ pc = Pinecone(api_key=PINECONE_API_KEY)
 index = pc.Index(host=PINECONE_INDEX_HOST)
 
 # --- LOAD MODELS ---
-# We are using the specific latest stable model from your screenshot
 gemini_model = GenerativeModel("gemini-2.5-flash")
-
-# CHANGED: Use the specific version tag '@001' found in your screenshot
 embed_model = MultiModalEmbeddingModel.from_pretrained("multimodalembedding@001")
 
 # Ensure mimetypes are loaded
@@ -75,13 +72,13 @@ def handle_embed():
             
         logging.info(f"Detected MIME type: {mime_type} for {gcs_uri}")
 
+        # Part object for Gemini
         image_part = Part.from_uri(gcs_uri, mime_type=mime_type)
 
         # 2. Ask Gemini to Describe it
         prompt = "Describe this image in detail. Mention objects, colors, actions, text, and the mood. Be concise but thorough."
         
         try:
-            # Pass safety_settings here to prevent blocks
             response = gemini_model.generate_content(
                 [image_part, prompt],
                 safety_settings=safety_settings
@@ -96,16 +93,23 @@ def handle_embed():
 
         logging.info(f"Gemini Description: {description}")
 
-        # 3. Embed the DESCRIPTION
-        # CHANGED: Truncate description to strictly less than 1024 characters
+        # 3. Embed BOTH Image + Text (The Fix)
+        # We load the image as a Vertex AI Image object to pass to the embedding model
+        vertex_image = Image.load_from_file(gcs_uri)
+        
+        # Truncate description slightly to be safe
         safe_description_for_embedding = description[:1000]
         
         try:
-            embeddings = embed_model.get_embeddings(contextual_text=safe_description_for_embedding)
-            vector = embeddings.text_embedding
+            # THIS IS THE KEY CHANGE: We pass 'image=' AND 'contextual_text='
+            embeddings = embed_model.get_embeddings(
+                image=vertex_image,
+                contextual_text=safe_description_for_embedding
+            )
+            vector = embeddings.image_embedding # Use the combined image embedding
         except Exception as embed_err:
             logging.error(f"Embedding generation failed: {embed_err}")
-            raise embed_err # Re-raise to trigger the main exception handler
+            raise embed_err 
 
         # 4. Upsert to Pinecone
         safe_metadata_desc = (description[:900] + '..') if len(description) > 900 else description
@@ -128,14 +132,13 @@ def handle_embed():
             "status": "indexed",
             "embedding_done": True,
             "ai_description": description,
-            "model_used": "gemini-2.5-flash"
+            "model_used": "gemini-2.5-flash + hybrid-embed"
         })
         
         logging.info(f"Successfully indexed {image_id}")
         return "", 204
 
     except Exception as e:
-        # Log the full traceback to help debug
         logging.exception(f"Error in embed worker: {e}")
         return "Error", 500
 
