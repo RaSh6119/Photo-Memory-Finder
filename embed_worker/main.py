@@ -26,14 +26,14 @@ pc = Pinecone(api_key=PINECONE_API_KEY)
 index = pc.Index(host=PINECONE_INDEX_HOST)
 
 # --- LOAD MODELS ---
-# CHANGED: Use the stable alias 'gemini-1.5-flash' instead of specific versions
-gemini_model = GenerativeModel("gemini-1.5-flash")
+# CHANGED: Switched to 'gemini-1.0-pro-vision' (The stable, widely available multimodal model)
+gemini_model = GenerativeModel("gemini-1.0-pro-vision")
 embed_model = MultiModalEmbeddingModel.from_pretrained("multimodalembedding")
 
 # Ensure mimetypes are loaded
 mimetypes.init()
 
-# --- SAFETY SETTINGS (Allow standard photos) ---
+# --- SAFETY SETTINGS ---
 safety_settings = {
     HarmCategory.HARM_CATEGORY_HATE_SPEECH: HarmBlockThreshold.BLOCK_ONLY_HIGH,
     HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT: HarmBlockThreshold.BLOCK_ONLY_HIGH,
@@ -120,7 +120,7 @@ def handle_embed():
             "status": "indexed",
             "embedding_done": True,
             "ai_description": description,
-            "model_used": "gemini-1.5-flash"
+            "model_used": "gemini-1.0-pro-vision"
         })
         
         logging.info(f"Successfully indexed {image_id}")
