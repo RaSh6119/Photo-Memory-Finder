@@ -2,11 +2,11 @@ import os
 import json
 import logging
 import base64
-import mimetypes  # <--- Added to detect PNG vs JPG
+import mimetypes
 from flask import Flask, request
 from google.cloud import firestore, storage
 import vertexai
-from vertexai.generative_models import GenerativeModel, Part
+from vertexai.generative_models import GenerativeModel, Part, HarmCategory, HarmBlockThreshold
 from vertexai.vision_models import MultiModalEmbeddingModel
 from pinecone import Pinecone
 
@@ -28,6 +28,17 @@ index = pc.Index(host=PINECONE_INDEX_HOST)
 # --- LOAD MODELS ---
 gemini_model = GenerativeModel("gemini-1.5-flash-001")
 embed_model = MultiModalEmbeddingModel.from_pretrained("multimodalembedding")
+
+# Ensure mimetypes are loaded
+mimetypes.init()
+
+# --- SAFETY SETTINGS (Allow standard photos) ---
+safety_settings = {
+    HarmCategory.HARM_CATEGORY_HATE_SPEECH: HarmBlockThreshold.BLOCK_ONLY_HIGH,
+    HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT: HarmBlockThreshold.BLOCK_ONLY_HIGH,
+    HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT: HarmBlockThreshold.BLOCK_ONLY_HIGH,
+    HarmCategory.HARM_CATEGORY_HARASSMENT: HarmBlockThreshold.BLOCK_ONLY_HIGH,
+}
 
 @app.route("/", methods=["POST"])
 def handle_embed():
@@ -51,10 +62,10 @@ def handle_embed():
     logging.info(f"Processing image: {image_id}")
 
     try:
-        # 1. Prepare Image for Gemini (With correct MIME type)
+        # 1. Prepare Image for Gemini
         gcs_uri = f"gs://{bucket_name}/{gcs_path}"
         
-        # Detect mime type (e.g., 'image/png' or 'image/jpeg')
+        # Detect mime type
         mime_type, _ = mimetypes.guess_type(gcs_path)
         if not mime_type:
             mime_type = "image/jpeg" # Fallback
@@ -65,8 +76,22 @@ def handle_embed():
 
         # 2. Ask Gemini to Describe it
         prompt = "Describe this image in detail. Mention objects, colors, actions, text, and the mood. Be concise but thorough."
-        response = gemini_model.generate_content([image_part, prompt])
-        description = response.text
+        
+        try:
+            # Pass safety_settings here to prevent blocks
+            response = gemini_model.generate_content(
+                [image_part, prompt],
+                safety_settings=safety_settings
+            )
+            description = response.text
+        except ValueError:
+            logging.warning("Gemini response was blocked by safety filters. Using fallback.")
+            description = "An image containing visual content."
+        except Exception as gemini_err:
+             logging.error(f"Gemini generation failed: {gemini_err}")
+             # Detailed error logging to see the real cause if it's not safety
+             description = f"Image processing error: {str(gemini_err)}"
+
         logging.info(f"Gemini Description: {description}")
 
         # 3. Embed the DESCRIPTION
@@ -74,6 +99,8 @@ def handle_embed():
         vector = embeddings.text_embedding
 
         # 4. Upsert to Pinecone
+        safe_metadata_desc = (description[:900] + '..') if len(description) > 900 else description
+        
         index.upsert(
             vectors=[
                 {
@@ -81,7 +108,7 @@ def handle_embed():
                     "values": vector,
                     "metadata": {
                         "gcs_path": gcs_path,
-                        "ai_description": description
+                        "ai_description": safe_metadata_desc
                     } 
                 }
             ]
@@ -99,6 +126,7 @@ def handle_embed():
         return "", 204
 
     except Exception as e:
+        # Log the full traceback to help debug
         logging.exception(f"Error in embed worker: {e}")
         return "Error", 500
 
