@@ -25,35 +25,9 @@ vertexai.init(project=PROJECT_ID, location=LOCATION)
 pc = Pinecone(api_key=PINECONE_API_KEY)
 index = pc.Index(host=PINECONE_INDEX_HOST)
 
-# --- MODEL FALLBACK STRATEGY (Updated for 2025) ---
-def get_working_gemini_model():
-    """Tries to load the best available Gemini model based on your screenshot."""
-    candidates = [
-        "gemini-2.5-flash",      # Latest stable (June 2025)
-        "gemini-2.0-flash-001",  # Previous stable (Feb 2025)
-        "gemini-1.5-flash-002",  # Legacy fallback
-        "gemini-1.5-flash"       # Generic legacy alias
-    ]
-    
-    for model_name in candidates:
-        try:
-            # We just try to instantiate it; the real test is when we call it.
-            # But usually, invalid names fail early or on first call.
-            model = GenerativeModel(model_name)
-            logging.info(f"Selected Gemini Model: {model_name}")
-            return model, model_name
-        except Exception:
-            continue
-    
-    # Default fallback
-    logging.warning("All model candidates failed locally. Defaulting to gemini-2.5-flash.")
-    return GenerativeModel("gemini-2.5-flash"), "gemini-2.5-flash"
-
-# Load the models globally
-gemini_model, model_name_used = get_working_gemini_model()
-
-# Note: The screenshot also showed 'multimodalembedding@001', 
-# so 'multimodalembedding' generic alias should still work fine.
+# --- LOAD MODELS ---
+# We are using the specific latest stable model from your screenshot
+gemini_model = GenerativeModel("gemini-2.5-flash")
 embed_model = MultiModalEmbeddingModel.from_pretrained("multimodalembedding")
 
 # Ensure mimetypes are loaded
@@ -145,7 +119,7 @@ def handle_embed():
             "status": "indexed",
             "embedding_done": True,
             "ai_description": description,
-            "model_used": model_name_used
+            "model_used": "gemini-2.5-flash"
         })
         
         logging.info(f"Successfully indexed {image_id}")
