@@ -26,7 +26,8 @@ pc = Pinecone(api_key=PINECONE_API_KEY)
 index = pc.Index(host=PINECONE_INDEX_HOST)
 
 # --- LOAD MODELS ---
-gemini_model = GenerativeModel("gemini-1.5-flash-001")
+# CHANGED: Use the stable alias 'gemini-1.5-flash' instead of specific versions
+gemini_model = GenerativeModel("gemini-1.5-flash")
 embed_model = MultiModalEmbeddingModel.from_pretrained("multimodalembedding")
 
 # Ensure mimetypes are loaded
