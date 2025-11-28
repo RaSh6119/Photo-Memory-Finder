@@ -72,7 +72,7 @@ def generate_signed_url(blob_name):
         return None
 
 def rerank_results(query, initial_matches):
-    """Uses Gemini to filter and resort the vector search results."""
+    """Uses Gemini to filter and resort the vector search results with weighted logic."""
     if not initial_matches:
         return []
 
@@ -82,12 +82,11 @@ def rerank_results(query, initial_matches):
     
     for i, match in enumerate(initial_matches):
         img_id = match['id']
-        # We fetch the AI description we stored in Pinecone!
         desc = match['metadata'].get('ai_description', 'No description')
-        
         candidates_text += f"ID: {img_id}\nDescription: {desc}\n\n"
         valid_candidates[img_id] = match 
 
+    # --- WEIGHTED PROMPT ---
     prompt = f"""
     You are an intelligent search ranking system.
     
@@ -98,13 +97,16 @@ def rerank_results(query, initial_matches):
     {candidates_text}
     
     Task:
-    1. Select ONLY the images that are relevant to the query.
-    2. Sort them by relevance.
-    3. Return a JSON object with a list of "ids".
+    1. Select images relevant to the query.
+    2. Rank them based on the PROMINENCE of the queried object.
+       - HIGH WEIGHT: The object is the main subject, large, or in the foreground.
+       - MEDIUM WEIGHT: The object is present but shares focus with other elements.
+       - LOW WEIGHT: The object is small, in the background, or just a minor detail.
+    3. Return a JSON object with a list of "ids" sorted from Highest Weight to Lowest Weight.
     
     Example Output:
     {{
-        "ids": ["id_1", "id_5"]
+        "ids": ["id_best_match", "id_good_match", "id_okay_match"]
     }}
     """
 
@@ -125,7 +127,6 @@ def rerank_results(query, initial_matches):
         final_results = []
         for img_id in ranked_ids:
             if img_id in valid_candidates:
-                # Optional: Overwrite score to reflect confidence
                 final_results.append(valid_candidates[img_id])
                 
         return final_results
