@@ -1,11 +1,13 @@
 import os
 import logging
 import datetime
+import json
 import google.auth
 from google.auth import impersonated_credentials
 from flask import Flask, request, jsonify
 from google.cloud import firestore, storage
 import vertexai
+from vertexai.generative_models import GenerativeModel, GenerationConfig
 from vertexai.vision_models import MultiModalEmbeddingModel
 from pinecone import Pinecone
 
@@ -15,14 +17,12 @@ LOCATION = "us-central1"
 BUCKET_NAME = os.environ.get("PMF_BUCKET_NAME", "pmf-photos")
 PINECONE_API_KEY = os.environ.get("PINECONE_API_KEY")
 PINECONE_INDEX_HOST = os.environ.get("PINECONE_INDEX_HOST")
-
-# --- Explicit Service Account Email ---
 SERVICE_ACCOUNT_EMAIL = "732072067872-compute@developer.gserviceaccount.com"
 
 app = Flask(__name__)
 logging.basicConfig(level=logging.INFO)
 
-# --- CORS Helper Functions (ADDED) ---
+# --- CORS Helper ---
 def add_cors_headers(response):
     response.headers['Access-Control-Allow-Origin'] = '*'
     response.headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization'
@@ -30,13 +30,9 @@ def add_cors_headers(response):
     return response
 
 app.after_request(add_cors_headers)
-# -------------------------------------
 
-# --- CREDENTIAL SETUP ---
-# 1. Get the basic token credentials
+# --- CREDENTIALS ---
 source_credentials, project = google.auth.default()
-
-# 2. Wrap them in Impersonated Credentials
 signing_credentials = impersonated_credentials.Credentials(
     source_credentials=source_credentials,
     target_principal=SERVICE_ACCOUNT_EMAIL,
@@ -44,7 +40,7 @@ signing_credentials = impersonated_credentials.Credentials(
     lifetime=3600
 )
 
-# 3. Initialize Clients
+# --- CLIENTS ---
 firestore_client = firestore.Client(project=PROJECT_ID, credentials=source_credentials)
 storage_client = storage.Client(project=PROJECT_ID, credentials=signing_credentials)
 vertexai.init(project=PROJECT_ID, location=LOCATION, credentials=source_credentials)
@@ -52,14 +48,19 @@ vertexai.init(project=PROJECT_ID, location=LOCATION, credentials=source_credenti
 pc = Pinecone(api_key=PINECONE_API_KEY)
 index = pc.Index(host=PINECONE_INDEX_HOST)
 
+# --- LOAD MODELS ---
+# Judge/Reranker Model (Must match what works in your region)
+ranking_model = GenerativeModel("gemini-2.5-flash")
+
+# Embedding Model (Must match the worker's version)
+embed_model = MultiModalEmbeddingModel.from_pretrained("multimodalembedding@001")
+
+
 def generate_signed_url(blob_name):
-    """Generates a V4 signed URL using the impersonated credentials."""
+    """Generates a V4 signed URL."""
     try:
         bucket = storage_client.bucket(BUCKET_NAME)
         blob = bucket.blob(blob_name)
-        
-        # 'storage_client' uses signing_credentials, so explicit service account email 
-        # is optional here, but good for clarity if needed.
         url = blob.generate_signed_url(
             version="v4",
             expiration=datetime.timedelta(minutes=15),
@@ -68,16 +69,77 @@ def generate_signed_url(blob_name):
         return url
     except Exception as e:
         logging.error(f"Error signing URL: {e}")
-        return f"Error signing URL: {str(e)}"
+        return None
 
-# CHANGED: Added OPTIONS method for CORS pre-flight
+def rerank_results(query, initial_matches):
+    """Uses Gemini to filter and resort the vector search results."""
+    if not initial_matches:
+        return []
+
+    # 1. Prepare the prompt for Gemini
+    candidates_text = ""
+    valid_candidates = {} 
+    
+    for i, match in enumerate(initial_matches):
+        img_id = match['id']
+        # We fetch the AI description we stored in Pinecone!
+        desc = match['metadata'].get('ai_description', 'No description')
+        
+        candidates_text += f"ID: {img_id}\nDescription: {desc}\n\n"
+        valid_candidates[img_id] = match 
+
+    prompt = f"""
+    You are an intelligent search ranking system.
+    
+    User Query: "{query}"
+    
+    Here is a list of candidate images with their descriptions:
+    
+    {candidates_text}
+    
+    Task:
+    1. Select ONLY the images that are relevant to the query.
+    2. Sort them by relevance.
+    3. Return a JSON object with a list of "ids".
+    
+    Example Output:
+    {{
+        "ids": ["id_1", "id_5"]
+    }}
+    """
+
+    try:
+        # 2. Call Gemini
+        response = ranking_model.generate_content(
+            prompt,
+            generation_config=GenerationConfig(response_mime_type="application/json")
+        )
+        
+        # 3. Parse JSON
+        ranked_data = json.loads(response.text)
+        ranked_ids = ranked_data.get("ids", [])
+        
+        logging.info(f"Reranking: kept {len(ranked_ids)} of {len(initial_matches)} results")
+
+        # 4. Reconstruct the results list
+        final_results = []
+        for img_id in ranked_ids:
+            if img_id in valid_candidates:
+                # Optional: Overwrite score to reflect confidence
+                final_results.append(valid_candidates[img_id])
+                
+        return final_results
+
+    except Exception as e:
+        logging.error(f"Reranking failed: {e}")
+        return initial_matches
+
+
 @app.route("/search", methods=["POST", "GET", "OPTIONS"])
 def search():
-    # CHANGED: Handle pre-flight OPTIONS request
     if request.method == "OPTIONS":
         return "", 204
 
-    # 1. Get the query text
     query_text = request.args.get("q")
     if request.method == "POST":
         data = request.get_json(silent=True)
@@ -90,24 +152,28 @@ def search():
     logging.info(f"Searching for: {query_text}")
 
     try:
-        # 2. Convert text to vector using Vertex AI
-        model = MultiModalEmbeddingModel.from_pretrained("multimodalembedding@001")
-        embeddings = model.get_embeddings(contextual_text=query_text)
+        # 1. Embed Query
+        embeddings = embed_model.get_embeddings(contextual_text=query_text)
         vector = embeddings.text_embedding
 
-        # 3. Query Pinecone (Vector Search)
+        # 2. Vector Search (Get Top 20 Candidates)
         search_results = index.query(
             vector=vector,
-            top_k=10,
+            top_k=20, 
             include_metadata=True
         )
+        
+        matches = search_results["matches"]
 
+        # 3. AI Reranking
+        if matches:
+            matches = rerank_results(query_text, matches)
+
+        # 4. Format Results
         results = []
-        for match in search_results["matches"]:
+        for match in matches:
             image_id = match["id"]
-            score = match["score"]
-            
-            # Get GCS path from Pinecone metadata (fastest) 
+            score = match.get("score", 0)
             gcs_path = match["metadata"].get("gcs_path")
             
             if gcs_path:
