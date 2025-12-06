@@ -22,7 +22,7 @@ SERVICE_ACCOUNT_EMAIL = "732072067872-compute@developer.gserviceaccount.com"
 app = Flask(__name__)
 logging.basicConfig(level=logging.INFO)
 
-# --- CORS Helper ---
+# Access control
 def add_cors_headers(response):
     response.headers['Access-Control-Allow-Origin'] = '*'
     response.headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization'
@@ -31,7 +31,7 @@ def add_cors_headers(response):
 
 app.after_request(add_cors_headers)
 
-# --- CREDENTIALS ---
+# Credentials for authentication
 source_credentials, project = google.auth.default()
 signing_credentials = impersonated_credentials.Credentials(
     source_credentials=source_credentials,
@@ -40,7 +40,6 @@ signing_credentials = impersonated_credentials.Credentials(
     lifetime=3600
 )
 
-# --- CLIENTS ---
 firestore_client = firestore.Client(project=PROJECT_ID, credentials=source_credentials)
 storage_client = storage.Client(project=PROJECT_ID, credentials=signing_credentials)
 vertexai.init(project=PROJECT_ID, location=LOCATION, credentials=source_credentials)
@@ -48,11 +47,11 @@ vertexai.init(project=PROJECT_ID, location=LOCATION, credentials=source_credenti
 pc = Pinecone(api_key=PINECONE_API_KEY)
 index = pc.Index(host=PINECONE_INDEX_HOST)
 
-# --- LOAD MODELS ---
-# Judge/Reranker Model (Must match what works in your region)
+# Models
+# Judge/Reranker Model
 ranking_model = GenerativeModel("gemini-2.5-flash")
 
-# Embedding Model (Must match the worker's version)
+# Embedding Model
 embed_model = MultiModalEmbeddingModel.from_pretrained("multimodalembedding@001")
 
 
@@ -76,7 +75,6 @@ def rerank_results(query, initial_matches):
     if not initial_matches:
         return []
 
-    # 1. Prepare the prompt for Gemini
     candidates_text = ""
     valid_candidates = {} 
     
@@ -86,9 +84,8 @@ def rerank_results(query, initial_matches):
         candidates_text += f"ID: {img_id}\nDescription: {desc}\n\n"
         valid_candidates[img_id] = match 
 
-    # --- WEIGHTED PROMPT ---
+    # Prompt for reranking
     prompt = f"""
-    You are an intelligent search ranking system.
     
     User Query: "{query}"
     
@@ -111,19 +108,16 @@ def rerank_results(query, initial_matches):
     """
 
     try:
-        # 2. Call Gemini
         response = ranking_model.generate_content(
             prompt,
             generation_config=GenerationConfig(response_mime_type="application/json")
         )
         
-        # 3. Parse JSON
         ranked_data = json.loads(response.text)
         ranked_ids = ranked_data.get("ids", [])
         
         logging.info(f"Reranking: kept {len(ranked_ids)} of {len(initial_matches)} results")
 
-        # 4. Reconstruct the results list
         final_results = []
         for img_id in ranked_ids:
             if img_id in valid_candidates:
@@ -153,11 +147,10 @@ def search():
     logging.info(f"Searching for: {query_text}")
 
     try:
-        # 1. Embed Query
         embeddings = embed_model.get_embeddings(contextual_text=query_text)
         vector = embeddings.text_embedding
 
-        # 2. Vector Search (Get Top 20 Candidates)
+        # Vector Search to get top 20
         search_results = index.query(
             vector=vector,
             top_k=20, 
@@ -166,11 +159,10 @@ def search():
         
         matches = search_results["matches"]
 
-        # 3. AI Reranking
+        # Reranking
         if matches:
             matches = rerank_results(query_text, matches)
 
-        # 4. Format Results
         results = []
         for match in matches:
             image_id = match["id"]
